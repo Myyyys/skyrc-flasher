@@ -14,13 +14,13 @@ use crate::device::SkyRCCharger;
     name = "skyrc-flasher",
     author = "SkyRC Linux Community",
     version = "1.0.0",
-    about = "SkyRC Smart Charger firmware flasher and updater for Linux"
+    about = "SkyRC Smart Charger firmware flasher and updater for Linux and macOS"
 )]
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
 
-    /// Specific hidraw device path (e.g. /dev/hidraw11)
+    /// Specific HID device path (Linux: /dev/hidraw11, macOS: the DevSrvsID:... path shown by `info`)
     #[arg(short, long, global = true)]
     device: Option<PathBuf>,
 }
@@ -77,18 +77,21 @@ enum Commands {
 fn get_charger(dev_opt: Option<&PathBuf>) -> Result<SkyRCCharger, Box<dyn std::error::Error>> {
     let path = match dev_opt {
         Some(p) => p.clone(),
-        None => SkyRCCharger::find_device().ok_or(
-            "No SkyRC charger detected on USB (looking for VID 0000: PID 0001).\n\
-             Make sure your charger is connected via a USB-C data cable and you have permissions on /dev/hidraw*.\n\
-             Tip: Run with sudo or set up udev rules.",
-        )?,
+        None => SkyRCCharger::find_device().ok_or_else(|| {
+            format!(
+                "No SkyRC charger detected on USB (looking for VID 0000: PID 0001).\n\
+                 Make sure your charger is connected via a USB-C data cable.\n{}",
+                SkyRCCharger::ACCESS_HINT
+            )
+        })?,
     };
 
     let charger = SkyRCCharger::open(&path).map_err(|e| {
         format!(
-            "Failed to open {}: {}.\nTip: Try running with sudo or check udev permissions.",
+            "Failed to open {}: {}.\n{}",
             path.display(),
-            e
+            e,
+            SkyRCCharger::ACCESS_HINT
         )
     })?;
 
