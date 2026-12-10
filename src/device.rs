@@ -1,10 +1,19 @@
-use std::fs::OpenOptions;
-use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
-use crate::api::{get_model_name, SKYRC_PID, SKYRC_VID};
+use crate::api::get_model_name;
+
+// The platform-specific USB HID layer lives in `transport/`.
+#[cfg(target_os = "linux")]
+#[path = "transport/hidraw.rs"]
+mod transport;
+
+#[cfg(not(target_os = "linux"))]
+#[path = "transport/hidapi.rs"]
+mod transport;
+
+use transport::Transport;
 
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
@@ -22,81 +31,27 @@ pub struct DeviceInfo {
 }
 
 pub struct SkyRCCharger {
-    fd: OwnedFd,
+    transport: Transport,
     pub path: PathBuf,
 }
 
 impl SkyRCCharger {
+    /// Platform-specific advice shown when the charger cannot be found or opened.
+    pub const ACCESS_HINT: &'static str = transport::ACCESS_HINT;
+
     pub fn find_device() -> Option<PathBuf> {
-        let entries = std::fs::read_dir("/sys/class/hidraw").ok()?;
-        for entry in entries.flatten() {
-            let uevent_path = entry.path().join("device/uevent");
-            if let Ok(content) = std::fs::read_to_string(&uevent_path) {
-                for line in content.lines() {
-                    if let Some(id_str) = line.strip_prefix("HID_ID=") {
-                        let parts: Vec<&str> = id_str.split(':').collect();
-                        if parts.len() >= 3 {
-                            if let (Ok(vid), Ok(pid)) = (
-                                u16::from_str_radix(parts[1], 16),
-                                u16::from_str_radix(parts[2], 16),
-                            ) {
-                                if vid == SKYRC_VID && pid == SKYRC_PID {
-                                    let dev_name = entry.file_name();
-                                    return Some(PathBuf::from("/dev").join(dev_name));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        None
+        Transport::find_device()
     }
 
     pub fn open(path: &Path) -> Result<Self, std::io::Error> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)?;
-
-        // Set non-blocking mode
-        let fd = file.as_raw_fd();
-        unsafe {
-            let flags = libc::fcntl(fd, libc::F_GETFL, 0);
-            if flags >= 0 {
-                libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-            }
-        }
-
         Ok(Self {
-            fd: file.into(),
+            transport: Transport::open(path)?,
             path: path.to_path_buf(),
         })
     }
 
     pub fn drain(&self) {
-        let mut pollfd = libc::pollfd {
-            fd: self.fd.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        loop {
-            let ret = unsafe { libc::poll(&mut pollfd, 1, 50) };
-            if ret <= 0 {
-                break;
-            }
-            let mut buf = [0u8; 65];
-            let n = unsafe {
-                libc::read(
-                    self.fd.as_raw_fd(),
-                    buf.as_mut_ptr() as *mut libc::c_void,
-                    65,
-                )
-            };
-            if n <= 0 {
-                break;
-            }
-        }
+        self.transport.drain();
     }
 
     pub fn send_report(&self, data: &[u8]) -> Result<(), std::io::Error> {
@@ -104,51 +59,20 @@ impl SkyRCCharger {
         buf[0] = 0x00; // Report ID 0
         let len = data.len().min(64);
         buf[1..1 + len].copy_from_slice(&data[..len]);
-
-        let n = unsafe {
-            libc::write(
-                self.fd.as_raw_fd(),
-                buf.as_ptr() as *const libc::c_void,
-                65,
-            )
-        };
-        if n < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(())
+        self.transport.write(&buf)
     }
 
     pub fn read_report(&self, timeout_ms: i32) -> Result<Option<[u8; 65]>, std::io::Error> {
-        let mut pollfd = libc::pollfd {
-            fd: self.fd.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
+        let (buf, n) = match self.transport.read_raw(timeout_ms)? {
+            Some(v) => v,
+            None => return Ok(None),
         };
-        let ret = unsafe { libc::poll(&mut pollfd, 1, timeout_ms) };
-        if ret < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        if ret == 0 {
-            return Ok(None);
-        }
-
-        let mut buf = [0u8; 65];
-        let n = unsafe {
-            libc::read(
-                self.fd.as_raw_fd(),
-                buf.as_mut_ptr() as *mut libc::c_void,
-                65,
-            )
-        };
-        if n < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
 
         let mut pkt = [0u8; 65];
         if n == 64 {
             pkt[1..65].copy_from_slice(&buf[..64]);
         } else if n > 0 {
-            let copy_len = (n as usize).min(65);
+            let copy_len = n.min(65);
             pkt[..copy_len].copy_from_slice(&buf[..copy_len]);
         }
         Ok(Some(pkt))
